@@ -1,0 +1,153 @@
+name: Push release to itch.io
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.9.0-beta.9)
+        required: true
+        type: string
+
+concurrency:
+  group: itch-upload
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    name: Push to itch.io
+    runs-on: ubuntu-latest
+    # `published` is never a draft; this keeps the guard explicit.
+    if: github.event_name != 'release' || github.event.release.draft == false
+    timeout-minutes: 60
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$DISPATCH_TAG"
+          else
+            TAG="$RELEASE_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::No release tag provided."
+            exit 1
+          fi
+          VER="${TAG#v}"
+          echo "Using tag $TAG (version $VER)"
+          {
+            echo "tag=$TAG"
+            echo "version=$VER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Skip draft releases
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DRAFT=$(gh release view "$TAG" -R "$REPO" --json isDraft --jq '.isDraft')
+          if [ "$DRAFT" = "true" ]; then
+            echo "Skipping draft release $TAG"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release assets
+        if: steps.draft.outputs.skip != 'true'
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p windows linux-appimage linux-deb
+
+          WIN="Subtone-Setup-${VER}.exe"
+          APPIMAGE="Subtone-${VER}.AppImage"
+          DEB="Subtone-${VER}.deb"
+
+          if ! gh release download "$TAG" -R "$REPO" --pattern "$WIN" --dir windows; then
+            echo "::error::Missing required Windows installer: $WIN on release $TAG"
+            exit 1
+          fi
+          echo "windows=true" >> "$GITHUB_OUTPUT"
+          echo "windows_file=windows/$WIN" >> "$GITHUB_OUTPUT"
+
+          if gh release download "$TAG" -R "$REPO" --pattern "$APPIMAGE" --dir linux-appimage; then
+            chmod +x "linux-appimage/$APPIMAGE"
+            echo "appimage=true" >> "$GITHUB_OUTPUT"
+            echo "appimage_file=linux-appimage/$APPIMAGE" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Linux AppImage $APPIMAGE not found on release $TAG; skipping linux-appimage channel."
+            echo "appimage=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if gh release download "$TAG" -R "$REPO" --pattern "$DEB" --dir linux-deb; then
+            echo "deb=true" >> "$GITHUB_OUTPUT"
+            echo "deb_file=linux-deb/$DEB" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Linux .deb $DEB not found on release $TAG; skipping linux-deb channel."
+            echo "deb=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install butler
+        if: steps.draft.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "${BUTLER_API_KEY:-}" ]; then
+            echo "::error::BUTLER_API_KEY secret is not set."
+            exit 1
+          fi
+          curl -fsSL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          mkdir -p "$HOME/butler"
+          unzip -o butler.zip -d "$HOME/butler"
+          chmod +x "$HOME/butler/butler"
+          echo "$HOME/butler" >> "$GITHUB_PATH"
+          "$HOME/butler/butler" -V
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+
+      - name: Push Windows build
+        if: steps.draft.outputs.skip != 'true' && steps.assets.outputs.windows == 'true'
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          VER: ${{ steps.meta.outputs.version }}
+          FILE: ${{ steps.assets.outputs.windows_file }}
+        run: butler push "$FILE" lowcloudsoftware/subtone:windows --userversion "$VER"
+
+      - name: Push Linux AppImage
+        if: steps.draft.outputs.skip != 'true' && steps.assets.outputs.appimage == 'true'
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          VER: ${{ steps.meta.outputs.version }}
+          FILE: ${{ steps.assets.outputs.appimage_file }}
+        run: butler push "$FILE" lowcloudsoftware/subtone:linux-appimage --userversion "$VER"
+
+      - name: Push Linux .deb
+        if: steps.draft.outputs.skip != 'true' && steps.assets.outputs.deb == 'true'
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          VER: ${{ steps.meta.outputs.version }}
+          FILE: ${{ steps.assets.outputs.deb_file }}
+        run: butler push "$FILE" lowcloudsoftware/subtone:linux-deb --userversion "$VER"
+
+      - name: Show itch.io status
+        if: steps.draft.outputs.skip != 'true'
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: butler status lowcloudsoftware/subtone
